@@ -16,8 +16,8 @@ import functools
 import inspect
 from shared.utils.plugins import WAN2GPPlugin
 
-# Verbose terminal logging. Set env var LORA_MANAGER_DEBUG=0 to silence.
-DEBUG = os.environ.get("LORA_MANAGER_DEBUG", "1") != "0"
+# Verbose terminal logging, off by default. Set env var LORA_MANAGER_DEBUG=1 to enable.
+DEBUG = os.environ.get("LORA_MANAGER_DEBUG", "0") == "1"
 
 def log(msg):
     """Debug print that can never raise (e.g. on consoles that can't encode some characters)."""
@@ -60,7 +60,10 @@ def _logged(fn):
 
 log(f"plugin module imported (gradio {getattr(gr, '__version__', '?')}, file {os.path.abspath(__file__)})")
 
-CIVITAI_HOST = "https://civitai.com"
+CIVITAI_HOST = "https://civitai.com"      # SFW site (PG / PG-13); also used for API calls
+CIVITAI_NSFW_HOST = "https://civitai.red"  # NSFW site (R and above), same URL paths
+# nsfwLevel is a bitmask: 1=PG, 2=PG-13, 4=R, 8=X, 16=XXX, 32=Blocked. Anything from R up is NSFW.
+NSFW_LEVEL_BITS = 4 | 8 | 16 | 32
 REST_URL = "https://civitai.com/api/v1/models"
 ENUMS_URL = "https://civitai.com/api/v1/enums"
 IMAGE_BASE_URL = "https://imagecache.civitai.com/xG1nkqKTMzGDvpLrqFT7WA"
@@ -146,6 +149,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
         self.manager_to_browser_state = None
         self.civit_tabs = None
         self.api_key = None
+        self.loras_multipliers = None  # filled in by WanGP if the generator exposes it
         log(f"plugin instance created (cwd={os.getcwd()}, plugin_dir={self.plugin_dir})")
 
     def setup_ui(self):
@@ -157,6 +161,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
         self.request_component("state")
         self.request_component("prompt")
         self.request_component("loras_choices")
+        self.request_component("loras_multipliers")
         self.request_component("main_tabs")
         log("requested globals: get_lora_dir, get_state_model_type, model_types, get_model_name; components: state, prompt, loras_choices, main_tabs")
 
@@ -167,11 +172,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
         self.on_tab_outputs = []
 
         self.add_custom_js("""
-            console.log("[LoRA Manager] JS snippet start");
             window.civitSelectCard = function(id) {
                 const container = document.getElementById('civit_bridge_input');
                 if (!container) return;
-                const textarea = container.querySelector('textarea');
+                const textarea = container.querySelector('textarea, input');
                 if (!textarea) return;
                 textarea.value = id;
                 textarea.dispatchEvent(new Event('input', { bubbles: true }));
@@ -182,26 +186,32 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 if (btn) btn.click();
             }
 
-            window.toggleLoraCard = function(el, filename) {
-                el.classList.toggle('selected');
-
+            // Library grid: single selection. Sends the LoRA's path (relative to the loras root) to Python.
+            window.selectLoraCard = function(el, relpath) {
+                const grid = el.closest('.lora-grid');
+                if (grid) grid.querySelectorAll('.lora-item.selected').forEach(x => x.classList.remove('selected'));
+                el.classList.add('selected');
                 const bridge = document.getElementById('lora_selection_bridge');
-                if (!bridge) return console.error('Bridge not found');
-                const textarea = bridge.querySelector('textarea');
-                
-                let current = [];
-                try { current = JSON.parse(textarea.value || "[]"); } catch(e) {}
-                
-                if (current.includes(filename)) {
-                    current = current.filter(x => x !== filename);
-                } else {
-                    current.push(filename);
-                }
-                
-                textarea.value = JSON.stringify(current);
+                if (!bridge) return console.error('[LoRA Manager] selection bridge not found');
+                const textarea = bridge.querySelector('textarea, input');
+                if (!textarea || textarea.value === relpath) return;
+                textarea.value = relpath;
                 textarea.dispatchEvent(new Event('input', { bubbles: true }));
             }
-            console.log("[LoRA Manager] JS snippet loaded OK");
+
+            // Clipboard copy with a fallback for plain-http pages (e.g. remote IP), where navigator.clipboard is unavailable.
+            window.loraManagerCopy = function(text) {
+                text = text || "";
+                const fallback = () => {
+                    const ta = document.createElement('textarea');
+                    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+                    document.body.appendChild(ta); ta.select();
+                    try { document.execCommand('copy'); } catch (e) { console.error('[LoRA Manager] copy failed', e); }
+                    document.body.removeChild(ta);
+                };
+                if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).catch(fallback);
+                else fallback();
+            }
         """)
         log("custom JS registered")
 
@@ -377,15 +387,18 @@ class LoraManagerPlugin(WAN2GPPlugin):
         if isinstance(raw, list): return ", ".join(raw)
         return str(raw).strip()
 
-    def write_lset(self, lora_full_path, prompt):
+    def write_lset(self, lora_full_path, prompt, loras_mult=None):
         lset_path = self.get_lset_path(lora_full_path)
         filename = os.path.basename(lora_full_path)
 
         existing = self.read_lset_data(lora_full_path)
         lora_list = existing.get("loras", [filename])
-        
+        if loras_mult is None: loras_mult = existing.get("loras_mult", "")
+
+        # Same layout as WanGP's own LoRA presets (WanGP reads "loras_mult" when the preset is picked).
         data = {
             "loras": lora_list,
+            "loras_mult": loras_mult,
             "prompt": prompt
         }
         
@@ -461,8 +474,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
         else:
             target_dir = os.path.join(self.lora_root, category)
             if os.path.isdir(target_dir):
-                for f in os.listdir(target_dir):
-                    if f.endswith(".safetensors") or f.endswith(".sft"): files_to_process.append(f)
+                files_to_process = self.list_lora_files(target_dir)
 
         if not files_to_process:
             gr.Warning("No files found to update.")
@@ -489,11 +501,18 @@ class LoraManagerPlugin(WAN2GPPlugin):
     def create_manager_ui(self):
         self.is_initialized = gr.State(False)
         self.refresh_trigger = gr.State(0)
-        self.lora_selection_state = gr.State([])
-        
+        self.lm_selected = gr.State("")             # selected LoRA, path relative to the loras root
+        self.lm_default_triggers = gr.State("")     # CivitAI trigger words, used by "Reset to default"
+        self.lm_model_id = gr.State(None)
+        self.lm_applied = gr.State({})              # LoRAs applied from this tab: value -> {title, triggers}
+
         self.manager_to_browser_state = gr.State()
 
-        gr.HTML("<style>.plugin-hidden-ui { display: none !important; }</style>")
+        gr.HTML("<style>.plugin-hidden-ui { display: none !important; }"
+                "#lm_mult_note { border-left: 3px solid #f59f00; padding: 4px 10px; }"
+                "#lm_desc textarea { font-size: 0.92em; line-height: 1.45; }"
+                "#lm_check_note { border-left: 3px solid #f59f00; padding: 4px 10px; margin-top: 10px; opacity: 0.9; }"
+                "#lm_guide { border-left: 3px solid #4dabf7; padding: 2px 10px; margin-bottom: 8px; font-size: 0.92em; }</style>")
         self.manager_to_browser_btn = gr.Button(visible=True, elem_id="manager_to_browser_btn", elem_classes=["plugin-hidden-ui"])
         self.lora_selection_bridge = gr.Textbox(elem_id="lora_selection_bridge", visible=True, elem_classes=["plugin-hidden-ui"])
 
@@ -503,16 +522,17 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 self.category_dropdown = gr.Dropdown(label="Category", choices=[], value=None, interactive=True)
 
                 self.lora_html_list = gr.HTML(elem_id="lora_html_list")
-                
+
                 with gr.Row():
                     self.refresh_btn = gr.Button("🔄 Refresh", size="sm")
                     self.update_all_btn = gr.Button("🔄 Update Metadata", size="sm", variant="secondary")
 
                 with gr.Accordion("⚙️ Settings", open=False):
                     self.api_key = gr.Textbox(
-                        label="CivitAI API Key", 
-                        type="password", 
-                        value=self.saved_settings.get("api_key", ""),
+                        label="CivitAI API Key",
+                        type="password",
+                        # Callables are re-read on every page load, so a refreshed page shows the saved key.
+                        value=lambda: self.saved_settings.get("api_key", ""),
                         info="Required for NSFW content and downloading certain models."
                     )
                     gr.Markdown(
@@ -521,126 +541,124 @@ class LoraManagerPlugin(WAN2GPPlugin):
                         'by clicking **“Add API key”** under the **API Keys** section.'
                     )
                     self.auto_fetch_chk = gr.Checkbox(
-                        label="Auto-fetch from CivitAI on select", 
-                        value=self.saved_settings.get("auto_fetch", False)
+                        label="Auto-fetch from CivitAI on select",
+                        value=lambda: self.saved_settings.get("auto_fetch", False)
                     )
                     self.preview_mode = gr.Radio(
                         label="Preview Download Mode",
                         choices=["Image Thumbnail (First Frame)", "Original Media (Video/Image)"],
-                        value=self.saved_settings.get("preview_mode", "Image Thumbnail (First Frame)")
+                        value=lambda: self.saved_settings.get("preview_mode", "Image Thumbnail (First Frame)")
                     )
                     self.save_settings_btn = gr.Button("💾 Save Settings", size="sm")
 
             with gr.Column(scale=2):
-                @gr.render(inputs=[self.lora_selection_state, self.refresh_trigger, self.auto_fetch_chk], triggers=[self.lora_selection_state.change, self.refresh_trigger.change])
-                def render_lora_details(selected_items, trig_val, auto_fetch):
-                    if not selected_items:
-                        gr.Markdown("*Select a LoRA to view details.*")
-                        return
-
-                    gr.Markdown(f"### 📝 Details ({len(selected_items)} selected)")
-
-                    for lora_name in selected_items:
-                        full_path = self.resolve_path(lora_name)
-                        
-                        current_prompt_str = self.read_lset_prompt_string(full_path)
-                        json_path = self.get_civitai_json_path(full_path)
-                        
-                        if not os.path.exists(json_path) and auto_fetch:
-                            self._fetch_and_process_single_lora(full_path)
-                            current_prompt_str = self.read_lset_prompt_string(full_path)
-
-                        civitai_data = None
-                        if os.path.exists(json_path):
-                            try:
-                                with open(json_path, 'r', encoding='utf-8') as f: civitai_data = json.load(f)
-                            except: pass
-
-                        with gr.Group():
-                            with gr.Row():
-                                gr.Markdown(f"#### {os.path.basename(lora_name)}")
-                            
-                            if civitai_data:
-                                model_id = civitai_data.get('modelId')
-                                images_list = civitai_data.get('images', [])
-                                if images_list:
-                                    img_urls = [img.get('url') for img in images_list[:4]]
-                                    gr.Gallery(value=img_urls, label="CivitAI Gallery", columns=4, height=200, object_fit="contain")
-                                else:
-                                    gr.Markdown("*No remote images found.*")
-
-                                model_name = civitai_data.get('model', {}).get('name', 'Unknown')
-                                base_model = civitai_data.get('baseModel', 'Unknown')
-                                gr.Markdown(f"**Model:** {model_name} | **Base:** {base_model}")
-                                
-                                with gr.Row():
-                                    if model_id:
-                                        view_btn = gr.Button("🔍 Browse on CivitAI", size="sm", variant="secondary")
-                                        view_btn.click(fn=lambda m=model_id: m, inputs=None, outputs=[self.manager_to_browser_state]).then(fn=None, js="window.triggerManagerToBrowser")
-                                    
-                                    upd_btn = gr.Button("🔄 Update Info", size="sm")
-                                    def do_upd(fp=full_path, cur_val=trig_val):
-                                        self._fetch_and_process_single_lora(fp)
-                                        return (cur_val or 0) + 1
-                                    upd_btn.click(fn=do_upd, inputs=None, outputs=[self.refresh_trigger])
-
-                                triggers = civitai_data.get('trainedWords', [])
-                                if triggers: gr.Markdown(f"**Triggers:** `{', '.join(triggers)}`")
-
-                            else:
-                                gr.Markdown("*No metadata found.*")
-                                man_fetch = gr.Button("🌐 Fetch Info", size="sm")
-                                def do_fetch(fp=full_path, cur_val=trig_val):
-                                    self._fetch_and_process_single_lora(fp)
-                                    return (cur_val or 0) + 1
-                                man_fetch.click(fn=do_fetch, inputs=None, outputs=[self.refresh_trigger])
-
-                            path_state = gr.State(full_path)
-                            prompt_input = gr.TextArea(value=current_prompt_str, label="Default Prompt", lines=2)
-                            save_btn = gr.Button("💾 Save Prompt", size="sm")
-                            save_btn.click(fn=self.save_lset_prompt, inputs=[path_state, prompt_input], outputs=None)
-                        gr.Markdown("---")
-
-                with gr.Column(visible=False) as self.actions_panel:
-                    gr.Markdown("### Inject to Generator")
-                    self.prompt_select_group = gr.CheckboxGroup(label="Select Prompts", choices=[])
-                    self.lora_select_group = gr.CheckboxGroup(label="Select LoRAs", choices=[])
-                    
+                gr.Markdown("**How to use this tab**\n"
+                            "1. Select a LoRA in the library on the left, then use this pane to review its trigger words "
+                            "and multiplier and apply them to the generator.\n"
+                            "2. To use several LoRAs together, repeat step 1 for each one using **➕ Apply and Stay Here**, "
+                            "then switch to the generator.\n"
+                            "3. Can't see a LoRA you just downloaded? Click **🔄 Refresh** under the library.",
+                            elem_id="lm_guide")
+                self.lm_empty = gr.Markdown("*Select a LoRA in the library to see its details and add it to the generator.*")
+                with gr.Column(visible=False) as self.lm_details:
+                    self.lm_header = gr.HTML()
                     with gr.Row():
-                        self.prompt_mode = gr.Radio(["Append To Current Prompts", "Overwrite Current Prompts"], value="Append To Current Prompts", label="Prompt Injection Mode")
-                        self.lora_mode = gr.Radio(["Append To Current Loras", "Overwrite Current Loras"], value="Append To Current Loras", label="Lora Injection Mode")
-                    self.use_btn = gr.Button("✨ Send to Generator", variant="primary")
+                        self.lm_fetch_btn = gr.Button("🌐 Fetch / Update CivitAI Info", size="sm")
+                        self.lm_browse_btn = gr.Button("🔍 Open in CivitAI Browser", size="sm", interactive=False)
+                    self.lm_desc = gr.Textbox(label="Description", lines=5, max_lines=5, interactive=False,
+                                              elem_id="lm_desc", autoscroll=False)
+
+                    with gr.Row(equal_height=True):
+                        self.lm_use_triggers = gr.Checkbox(label="Add to prompt", value=True, scale=0, min_width=170)
+                        self.lm_triggers = gr.Textbox(label="Trigger Words", lines=2, max_lines=4, scale=5,
+                                                      placeholder="No trigger words. Type your own if the LoRA needs any.")
+                        with gr.Column(scale=0, min_width=180):
+                            self.lm_reset_triggers = gr.Button("↺ Reset to default", size="sm")
+                            self.lm_copy_triggers = gr.Button("📋 Copy to Clipboard", size="sm")
+
+                    with gr.Row(equal_height=True):
+                        self.lm_use_mult = gr.Checkbox(label="Set multiplier", value=True, scale=0, min_width=170)
+                        self.lm_mult = gr.Textbox(label="LoRA Multiplier", value="1.0", scale=2, max_lines=1)
+                        with gr.Column(scale=3):
+                            gr.Markdown("⚠️ **Check the description above.** Many LoRAs recommend a specific strength "
+                                        "(for example 0.6–0.8). 1.0 is only a starting point. WanGP formats such as "
+                                        "`0.8;0.5` (per phase) also work here.", elem_id="lm_mult_note")
+
+                    with gr.Row():
+                        self.lm_apply_switch_btn = gr.Button("✨ Apply and Switch to Generator", variant="primary")
+                        self.lm_apply_stay_btn = gr.Button("➕ Apply and Stay Here", variant="secondary")
+                    self.lm_status = gr.Markdown("")
+
+                # Always visible: filled when the tab is first opened, then by Apply or the Sync button.
+                with gr.Row(equal_height=True):
+                    gr.Markdown("**LoRAs in the generator**")
+                    self.lm_sync_btn = gr.Button("🔄 Sync from Generator", size="sm", scale=0, min_width=180)
+                self.lm_applied_list = gr.HTML("<div style='opacity:0.7'>Loading the generator's LoRAs…</div>")
+                gr.Markdown("⚠️ **Double-check before generating.** Trigger words are simply added to the end of each "
+                            "prompt line, and the LoRA and multiplier are added to the generator's LoRA settings. "
+                            "Review both in the generator before you start. Some models use a strict prompt format "
+                            "(for example MiniMax, with separate sections), so you may need to move the trigger words "
+                            "into the right section of the prompt by hand.", elem_id="lm_check_note")
 
         self.on_tab_outputs = [self.is_initialized, self.category_dropdown, self.lora_html_list]
         log("LoRA Manager UI built (on_tab_outputs: is_initialized, category_dropdown, lora_html_list)")
 
-        self.category_dropdown.change(self.render_lora_grid, [self.state, self.category_dropdown, self.lora_selection_state], [self.lora_html_list])
-        self.refresh_btn.click(self.ui_refresh_click, [self.state, self.category_dropdown, self.lora_selection_state], [self.category_dropdown, self.lora_html_list])
-        self.update_all_btn.click(self.batch_update_metadata, [self.state, self.category_dropdown, self.lora_selection_state], [self.refresh_trigger])
+        self.category_dropdown.change(self.render_lora_grid, [self.state, self.category_dropdown, self.lm_selected], [self.lora_html_list])
+        self.refresh_btn.click(self.ui_refresh_click, [self.state, self.category_dropdown, self.lm_selected], [self.category_dropdown, self.lora_html_list])
+        self.update_all_btn.click(self.batch_update_metadata, [self.state, self.category_dropdown, self.lm_selected], [self.refresh_trigger]).then(
+            self.render_lora_grid, [self.state, self.category_dropdown, self.lm_selected], [self.lora_html_list])
 
         def save_manager_settings(key, auto, mode):
             self.save_settings_to_disk(api_key=key, auto_fetch=auto, preview_mode=mode)
             gr.Info("Settings saved!")
 
         self.save_settings_btn.click(
-            save_manager_settings, 
-            inputs=[self.api_key, self.auto_fetch_chk, self.preview_mode], 
+            save_manager_settings,
+            inputs=[self.api_key, self.auto_fetch_chk, self.preview_mode],
             outputs=None
         )
 
-        self.lora_selection_bridge.change(fn=lambda x: json.loads(x) if x else [], inputs=[self.lora_selection_bridge], outputs=[self.lora_selection_state])
+        detail_outputs = [self.lm_selected, self.lm_empty, self.lm_details, self.lm_header, self.lm_desc,
+                          self.lm_triggers, self.lm_default_triggers, self.lm_mult, self.lm_model_id,
+                          self.lm_browse_btn, self.lm_status]
+        # show_progress hidden: the details column becomes visible in this same update, and its children would otherwise
+        # keep a stale 'processing' overlay. Loading is near-instant unless auto-fetch looks the file up on CivitAI.
+        self.lora_selection_bridge.change(self.show_lora_details, [self.state, self.lora_selection_bridge, self.auto_fetch_chk, self.api_key],
+                                          detail_outputs, show_progress="hidden")
+        self.lm_fetch_btn.click(self.refetch_lora_details, [self.state, self.lm_selected, self.api_key], detail_outputs).then(
+            self.render_lora_grid, [self.state, self.category_dropdown, self.lm_selected], [self.lora_html_list])
 
-        self.lora_selection_state.change(
-            self.update_action_options, 
-            [self.lora_selection_state], 
-            [self.prompt_select_group, self.lora_select_group, self.actions_panel]
-        )
+        # Trigger words: edits are remembered in the LoRA's .lset file; Reset restores CivitAI's list.
+        self.lm_triggers.blur(self.save_lora_triggers, [self.state, self.lm_selected, self.lm_triggers], None)
+        self.lm_reset_triggers.click(lambda d: d, [self.lm_default_triggers], [self.lm_triggers]).then(
+            self.save_lora_triggers, [self.state, self.lm_selected, self.lm_triggers], None)
+        self.lm_copy_triggers.click(fn=None, inputs=[self.lm_triggers], outputs=None,
+                                    js="(t) => { window.loraManagerCopy(t); }").then(
+            lambda t: gr.Info("Trigger words copied to clipboard.") if (t or "").strip() else gr.Warning("No trigger words to copy."),
+            [self.lm_triggers], None)
 
-        self.use_btn.click(
-            self.finalize_injection, 
-            [self.prompt_select_group, self.lora_select_group, self.prompt_mode, self.lora_mode, self.prompt, self.loras_choices], 
-            [self.prompt, self.loras_choices, self.main_tabs]
-        )
+
+        self.lm_browse_btn.click(fn=lambda m: m, inputs=[self.lm_model_id], outputs=[self.manager_to_browser_state]).then(
+            fn=None, js="window.triggerManagerToBrowser")
+
+        apply_inputs = [self.state, self.lm_selected, self.lm_use_triggers, self.lm_triggers, self.lm_use_mult, self.lm_mult,
+                        self.lm_applied, self.prompt, self.loras_choices]
+        apply_outputs = [self.prompt, self.loras_choices]
+        if self.loras_multipliers is not None:
+            apply_inputs.append(self.loras_multipliers)
+            apply_outputs.append(self.loras_multipliers)
+        apply_outputs += [self.main_tabs, self.lm_status, self.lm_applied, self.lm_applied_list]
+        self.lm_apply_switch_btn.click(functools.partial(self.apply_lora_to_generator, True), apply_inputs, apply_outputs)
+        self.lm_apply_stay_btn.click(functools.partial(self.apply_lora_to_generator, False), apply_inputs, apply_outputs)
+
+        # Pull the generator's current LoRAs and multipliers into the reference list.
+        sync_inputs = [self.state, self.lm_applied, self.prompt, self.loras_choices]
+        if self.loras_multipliers is not None: sync_inputs.append(self.loras_multipliers)
+        self.lm_sync_btn.click(functools.partial(self.sync_from_generator, True), sync_inputs, [self.lm_applied, self.lm_applied_list])
+        # First time the tab opens, on_tab_select flips is_initialized False -> True: fill the list silently.
+        # (Later visits don't change it, so they don't re-sync; the button handles that.)
+        self.is_initialized.change(functools.partial(self.sync_from_generator, False), sync_inputs,
+                                   [self.lm_applied, self.lm_applied_list], show_progress="hidden")
 
     def create_browser_ui(self):
         self.civit_items = gr.State([])
@@ -656,6 +674,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
         d_period = self.saved_settings.get("period", "AllTime")
         if d_period not in PERIOD_OPTIONS: d_period = "AllTime"
         d_nsfw = self.saved_settings.get("nsfw", True)
+        d_hide_paid = bool(self.saved_settings.get("hide_paid", False))
         d_types = [t for t in self.saved_settings.get("types", ["Checkpoint", "LORA"]) if t in self.civit_model_types]
         d_base = [b for b in self.saved_settings.get("base", DEFAULT_BASE_SELECTION) if b in self.civit_base_models]
         d_page_size = self.saved_settings.get("page_size", 20)
@@ -675,7 +694,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
                                                     info="'Relevance' ranks text searches by match quality.")
                             self.period = gr.Dropdown(PERIOD_OPTIONS, value=d_period, label="Period",
                                                       info="Time window for browsing. Ignored for text searches.")
-                            self.nsfw = gr.Checkbox(label="NSFW", value=d_nsfw)
+                            with gr.Row():
+                                self.nsfw = gr.Checkbox(label="NSFW", value=d_nsfw)
+                                self.hide_paid = gr.Checkbox(label="Hide Paid", value=d_hide_paid,
+                                                             info="Hide models that need payment (paid / early access).")
                             self.types = gr.Dropdown(self.civit_model_types, value=d_types, multiselect=True,
                                                      filterable=True, label="Types")
                             self.base_search = gr.Textbox(
@@ -713,10 +735,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
 
         self.manager_to_browser_btn.click(self.bridge_manager_to_browser, inputs=[self.manager_to_browser_state], outputs=[self.main_tabs, self.bridge_input, self.browser_bridge_trigger])
 
-        def save_browser_settings(sort, period, nsfw, types, base, page_size):
-            self.save_settings_to_disk(sort=sort, period=period, nsfw=nsfw, types=types, base=base, page_size=page_size)
+        def save_browser_settings(sort, period, nsfw, hide_paid, types, base, page_size):
+            self.save_settings_to_disk(sort=sort, period=period, nsfw=nsfw, hide_paid=hide_paid, types=types, base=base, page_size=page_size)
 
-        save_inputs = [self.sort, self.period, self.nsfw, self.types, self.base, self.page_size]
+        save_inputs = [self.sort, self.period, self.nsfw, self.hide_paid, self.types, self.base, self.page_size]
         for comp in save_inputs:
             comp.change(save_browser_settings, inputs=save_inputs, outputs=None)
 
@@ -728,7 +750,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
         # Period has no effect on text search, so grey it out while a query is typed.
         self.query.change(lambda q: gr.update(interactive=not (q or "").strip()), [self.query], [self.period])
 
-        search_inputs = [self.query, self.sort, self.period, self.types, self.base, self.nsfw, self.page_size, self.api_key]
+        search_inputs = [self.query, self.sort, self.period, self.types, self.base, self.nsfw, self.page_size, self.api_key, self.hide_paid]
         page_outputs = [self.html_results, self.civit_items, self.civit_nav, self.status] + self.pager_outputs
         scroll_js = "() => { const el = document.getElementById('civit_pager_top'); if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'}); }"
 
@@ -769,6 +791,55 @@ class LoraManagerPlugin(WAN2GPPlugin):
         merged = list(dict.fromkeys(list(selected or []) + self.match_base_models(text)))
         return self.filter_base_choices(text, merged)
 
+    @staticmethod
+    def paid_info(model, version=None):
+        """(is_paid, tooltip) for a CivitAI model. Uses the model-level hasActivePaidAccess flag
+        (what CivitAI's hidePaid filter uses) plus per-version paidAccess / EarlyAccess details."""
+        versions = [version] if version else (model.get('modelVersions') or [])
+        details = []
+        for v in versions:
+            pa = v.get('paidAccess') or {}
+            if pa.get('permanent'):
+                details.append("permanently paid")
+            elif pa.get('endsAt') or v.get('earlyAccessDeadline') or v.get('availability') == 'EarlyAccess':
+                ends = str(pa.get('endsAt') or v.get('earlyAccessDeadline') or '')[:10]
+                details.append(f"paid early access{' until ' + ends if ends else ''}")
+        is_paid = bool(model.get('hasActivePaidAccess')) or bool(details)
+        if not is_paid: return False, ""
+        tip = "Paid model - needs payment (Buzz) to download"
+        if details: tip += f" ({details[0]})"
+        return True, tip
+
+    @staticmethod
+    def _nsfw_level(level):
+        try: return bool(int(level or 0) & NSFW_LEVEL_BITS)
+        except (TypeError, ValueError): return False
+
+    @classmethod
+    def is_nsfw_model(cls, model):
+        """NSFW if any NSFW marker is present: the nsfw flag, an 'nsfw' tag, or an R+ bit in nsfwLevel."""
+        if not model: return False
+        if model.get('nsfw') is True or cls._nsfw_level(model.get('nsfwLevel')): return True
+        return any(str(t).strip().lower() == 'nsfw' for t in (model.get('tags') or []))
+
+    @classmethod
+    def is_nsfw_image(cls, img):
+        if not img: return False
+        flag = img.get('nsfw')
+        return cls._nsfw_level(img.get('nsfwLevel')) or (flag not in (None, False, '', 'None', 'False'))
+
+    @staticmethod
+    def civitai_site(nsfw):
+        """civitai.red for NSFW content, civitai.com otherwise."""
+        return CIVITAI_NSFW_HOST if nsfw else CIVITAI_HOST
+
+    @staticmethod
+    def civitai_image_id(img):
+        """CivitAI image/video ID. The full-model endpoint omits 'id', but the media file is named <id>.<ext>."""
+        if isinstance(img.get('id'), int): return img['id']
+        m = re.search(r"/(\d+)\.[A-Za-z0-9]+(?:\?.*)?$", img.get('url') or "")
+        return int(m.group(1)) if m else None
+
     def _build_pager(self, elem_id):
         with gr.Row(elem_id=elem_id, equal_height=True):
             prev_btn = gr.Button("◀ Prev", size="sm", interactive=False, scale=0, min_width=90)
@@ -776,7 +847,19 @@ class LoraManagerPlugin(WAN2GPPlugin):
             next_btn = gr.Button("Next ▶", size="sm", interactive=False, scale=0, min_width=90)
         return prev_btn, label, next_btn
 
-    def render_lora_grid(self, state, category, selected_list):
+    @staticmethod
+    def list_lora_files(folder):
+        """LoRA files under folder, including subfolders (WanGP supports them), as paths relative to folder."""
+        found = []
+        for root, dirs, f_names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            rel_root = os.path.relpath(root, folder)
+            for f in f_names:
+                if f.endswith(".safetensors") or f.endswith(".sft"):
+                    found.append(f if rel_root == "." else os.path.join(rel_root, f))
+        return found
+
+    def render_lora_grid(self, state, category, selected):
         self.lora_root = self.discover_lora_root(state)
         files = []
         if category == "All LoRAs":
@@ -788,10 +871,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
                     if f.endswith(".safetensors") or f.endswith(".sft"):
                         files.append(os.path.join(rel_root, f) if rel_root else f)
         elif category and os.path.isdir(os.path.join(self.lora_root, category)):
-            target_dir = os.path.join(self.lora_root, category)
-            for f in os.listdir(target_dir):
-                if f.endswith(".safetensors") or f.endswith(".sft"):
-                    files.append(f)
+            files = self.list_lora_files(os.path.join(self.lora_root, category))
         files.sort()
         
         html = """<style>
@@ -800,22 +880,18 @@ class LoraManagerPlugin(WAN2GPPlugin):
             .lora-item:hover { border-color: #4dabf7; }
             .lora-item.selected { border-color: #4dabf7; box-shadow: 0 0 0 2px rgba(77, 171, 247, 0.4); }
             .lora-thumb { width: 100%; height: 100%; object-fit: cover; background: #111; display: block; }
-            .lora-name { position: absolute; bottom: 0; left: 0; width: 100%; background: rgba(0, 0, 0, 0.7); color: white !important; padding: 4px 6px; font-size: 11px; line-height: 1.2; font-weight: 600; text-shadow: none; z-index: 5; box-sizing: border-box; word-break: break-all; pointer-events: none; -webkit-font-smoothing: antialiased; }
+            .lora-name { position: absolute; bottom: 0; left: 0; width: 100%; background: rgba(0, 0, 0, 0.7); color: white !important; padding: 4px 6px; font-size: 11px; line-height: 1.2; font-weight: 600; text-shadow: none; z-index: 5; box-sizing: border-box; word-break: break-word; overflow-wrap: anywhere; pointer-events: none; -webkit-font-smoothing: antialiased; }
             .lora-check { position: absolute; top: 4px; right: 4px; width: 18px; height: 18px; border-radius: 50%; background: #4dabf7; display: none; align-items: center; justify-content: center; color: white; font-size: 12px; font-weight: bold; z-index: 10; box-shadow: 0 2px 4px rgba(0,0,0,0.3); }
             .lora-item.selected .lora-check { display: flex; }
         </style><div class="lora-grid">"""
         
         for f in files:
-            full_path = os.path.join(self.lora_root, f if category == "All LoRAs" else os.path.join(category, f))
-            json_path = self.get_civitai_json_path(full_path)
-            model_id = None
-            if os.path.exists(json_path):
-                try:
-                    with open(json_path) as jf:
-                        d = json.load(jf)
-                        model_id = d.get('modelId')
-                except: pass
-            
+            rel = f if category == "All LoRAs" else os.path.join(category, f)
+            full_path = os.path.join(self.lora_root, rel)
+            meta = self.read_lora_metadata(full_path)
+            model_id = (meta or {}).get('modelId')
+            title = html_lib.escape(self.lora_title(full_path, meta))
+
             _, img_path = self.get_local_preview_path(model_id)
             is_video = img_path and (img_path.endswith('.mp4') or img_path.endswith('.webm'))
             img_content = ""
@@ -824,10 +900,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 else: img_content = f'<img src="{img_path}" class="lora-thumb" loading="lazy">'
             else: img_content = f'<img src="{PLACEHOLDER_B64}" class="lora-thumb" loading="lazy">'
             
-            is_sel = f in selected_list
-            sel_class = "selected" if is_sel else ""
-            f_esc = f.replace("'", "\\'")
-            html += f"""<div class="lora-item {sel_class}" onclick="toggleLoraCard(this, '{f_esc}')"><div class="lora-check">✓</div>{img_content}<div class="lora-name">{os.path.basename(f)}</div></div>"""
+            rel_key = rel.replace(os.sep, "/")
+            sel_class = "selected" if selected and rel_key == str(selected).replace(os.sep, "/") else ""
+            js_arg = html_lib.escape(json.dumps(rel_key), quote=True)  # safe inside onclick="..."
+            html += f"""<div class="lora-item {sel_class}" onclick="selectLoraCard(this, {js_arg})" title="{html_lib.escape(rel_key, quote=True)}"><div class="lora-check">✓</div>{img_content}<div class="lora-name">{title}</div></div>"""
         html += "</div>"
         return html
 
@@ -850,7 +926,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 tf = os.path.basename(td)
                 if tf in [c[1] for c in choices]: val = tf
             except: pass
-        return True, gr.update(choices=choices, value=val), self.render_lora_grid(state, val, selected_list or [])
+        return True, gr.update(choices=choices, value=val), self.render_lora_grid(state, val, selected_list or "")
 
     # ---------- CivitAI search & pagination ----------
     #
@@ -864,12 +940,13 @@ class LoraManagerPlugin(WAN2GPPlugin):
         """Return a model ID if the query is a bare ID or a civitai.com/models/<id> URL."""
         q = (query or "").strip()
         if q.isdigit(): return int(q)
-        m = re.search(r"civitai\.(?:com|green)/models/(\d+)", q)
+        m = re.search(r"civitai\.(?:com|green|red)/models/(\d+)", q)
         return int(m.group(1)) if m else None
 
-    def build_search_params(self, query, sort, period, types, base, nsfw, page_size):
+    def build_search_params(self, query, sort, period, types, base, nsfw, page_size, hide_paid=False):
         q = (query or "").strip()
         params = {"limit": int(page_size or 20), "nsfw": "true" if nsfw else "false"}
+        if hide_paid: params["hidePaid"] = "true"  # server-side filter, same as the CivitAI website
         if types: params["types"] = list(types)
         if base: params["baseModels"] = list(base)
 
@@ -942,7 +1019,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
             status = f"{nav.get('label', 'Results')} · page {page + 1}"
         return self._page_result(new_nav, items, status)
 
-    def run_search(self, query, sort, period, types, base, nsfw, page_size, key):
+    def run_search(self, query, sort, period, types, base, nsfw, page_size, key, hide_paid=False):
         mid = self.parse_model_ref(query)
         if mid:
             nav = {"params": {"nsfw": "true"}, "cursors": [None], "page": 0, "has_next": False}
@@ -953,7 +1030,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
             except Exception as e:
                 return self._page_result(nav, [], f"⚠️ Model #{mid} not found: {e}")
 
-        params = self.build_search_params(query, sort, period, types, base, nsfw, page_size)
+        params = self.build_search_params(query, sort, period, types, base, nsfw, page_size, hide_paid)
         if "query" in params: label = f"Search “{params['query']}”"
         elif "username" in params: label = f"Models by @{params['username']}"
         else: label = f"Browse · {params['sort']} · {params['period']}"
@@ -982,12 +1059,14 @@ class LoraManagerPlugin(WAN2GPPlugin):
         if not items:
             return "<div style='color:#888; padding:20px; text-align:center; font-size:1.2em;'>No models found.</div>"
 
-        html = """<style>.civit-grid {display: grid;grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));gap: 16px;padding: 10px;font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;}.civit-card {background-color: #252630;border-radius: 12px;overflow: hidden;position: relative;padding-top: 150%;cursor: pointer;border: 1px solid #373a40;transition: transform 0.2s;box-sizing: border-box;}.civit-card:hover {transform: translateY(-4px);border-color: #4dabf7;box-shadow: 0 10px 20px rgba(0,0,0,0.5);}.civit-media-container {position: absolute;top: 0;left: 0;width: 100%;height: 100%;background: #101113;z-index: 1;}.civit-media {width: 100% !important;height: 100% !important;object-fit: cover !important;display: block;}.civit-overlay {position: absolute;bottom: 0;left: 0;right: 0;background: linear-gradient(to top, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.6) 60%, transparent 100%);padding: 50px 12px 12px 12px;pointer-events: none;z-index: 2;}.civit-title {color: #ffffff !important;font-weight: 700;font-size: 1rem;line-height: 1.3;text-shadow: 0 2px 3px rgba(0,0,0,1);margin-bottom: 6px;display: -webkit-box;-webkit-line-clamp: 3;-webkit-box-orient: vertical;overflow: hidden;}.civit-meta {display: flex;justify-content: space-between;align-items: center;font-size: 0.8rem;}.civit-badge {background: rgba(34, 139, 230, 0.9);color: #fff;padding: 3px 6px;border-radius: 4px;font-size: 0.75rem;font-weight: 500;}</style><div class="civit-grid">"""
+        html = """<style>.civit-grid {display: grid;grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));gap: 16px;padding: 10px;font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;}.civit-card {background-color: #252630;border-radius: 12px;overflow: hidden;position: relative;padding-top: 150%;cursor: pointer;border: 1px solid #373a40;transition: transform 0.2s;box-sizing: border-box;}.civit-card:hover {transform: translateY(-4px);border-color: #4dabf7;box-shadow: 0 10px 20px rgba(0,0,0,0.5);}.civit-media-container {position: absolute;top: 0;left: 0;width: 100%;height: 100%;background: #101113;z-index: 1;}.civit-media {width: 100% !important;height: 100% !important;object-fit: cover !important;display: block;}.civit-overlay {position: absolute;bottom: 0;left: 0;right: 0;background: linear-gradient(to top, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.6) 60%, transparent 100%);padding: 50px 12px 12px 12px;pointer-events: none;z-index: 2;}.civit-title {color: #ffffff !important;font-weight: 700;font-size: 1rem;line-height: 1.3;text-shadow: 0 2px 3px rgba(0,0,0,1);margin-bottom: 6px;display: -webkit-box;-webkit-line-clamp: 3;-webkit-box-orient: vertical;overflow: hidden;}.civit-meta {display: flex;justify-content: space-between;align-items: center;font-size: 0.8rem;}.civit-paid {display: inline-block;background: #f59f00;color: #111 !important;font-weight: 800;font-size: 0.85rem;line-height: 1;padding: 3px 6px;border-radius: 4px;margin-right: 6px;vertical-align: 2px;text-shadow: none;pointer-events: auto;cursor: help;}.civit-badge {background: rgba(34, 139, 230, 0.9);color: #fff;padding: 3px 6px;border-radius: 4px;font-size: 0.75rem;font-weight: 500;}</style><div class="civit-grid">"""
 
         for item in items:
             mid = item.get('id')
             if not isinstance(mid, int): continue
             name = html_lib.escape(item.get('name') or 'Unknown')
+            is_paid, paid_tip = self.paid_info(item)
+            paid_html = f'<span class="civit-paid" title="{html_lib.escape(paid_tip, quote=True)}">$</span>' if is_paid else ""
             stats = item.get('stats', {}) or {}
             thumbs = stats.get('thumbsUpCount', stats.get('favoriteCount', 0)) or 0
             dls = stats.get('downloadCount', 0) or 0
@@ -1015,7 +1094,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
             else:
                 media_html = '<div class="civit-media" style="display:flex;align-items:center;justify-content:center;color:#666;background:#222;">No Preview</div>'
 
-            html += f"""<div class="civit-card" onclick="window.civitSelectCard({mid})"><div class="civit-media-container">{media_html}</div><div class="civit-overlay"><div class="civit-title">{name}</div><div class="civit-meta"><span class="civit-badge">{mtype}</span><span style="color: #ffffff; text-shadow: 0 1px 3px rgba(0,0,0,1); font-weight: 600;">👍 {thumbs} · ⬇ {dls_str}</span></div></div></div>"""
+            html += f"""<div class="civit-card" onclick="window.civitSelectCard({mid})"><div class="civit-media-container">{media_html}</div><div class="civit-overlay"><div class="civit-title">{paid_html}{name}</div><div class="civit-meta"><span class="civit-badge">{mtype}</span><span style="color: #ffffff; text-shadow: 0 1px 3px rgba(0,0,0,1); font-weight: 600;">👍 {thumbs} · ⬇ {dls_str}</span></div></div></div>"""
 
         html += "</div>"
         return html
@@ -1035,8 +1114,16 @@ class LoraManagerPlugin(WAN2GPPlugin):
         except: pass
         
         name = full_data.get('name', 'Unknown')
-        creator = full_data.get('creator', {}).get('username', 'Unknown')
-        desc = full_data.get('description', 'No description.')
+        creator = (full_data.get('creator') or {}).get('username') or 'Unknown'
+        desc = full_data.get('description') or 'No description.'
+        site = self.civitai_site(self.is_nsfw_model(full_data))
+        model_url = f"{site}/models/{mid}"
+        name_link = (f"<a href='{model_url}' target='_blank' rel='noopener noreferrer' class='civit-title-link' "
+                     f"title='Open this model on CivitAI'>{html_lib.escape(name)} <span style='font-size:0.6em;'>↗</span></a>")
+        creator_html = html_lib.escape(creator)
+        if creator != 'Unknown':
+            creator_html = (f"<a href='{site}/user/{html_lib.escape(creator, quote=True)}' target='_blank' "
+                            f"rel='noopener noreferrer' class='civit-plain-link'>{creator_html}</a>")
         tags = ", ".join(full_data.get('tags', []))
 
         versions = full_data.get('modelVersions', [])
@@ -1059,7 +1146,11 @@ class LoraManagerPlugin(WAN2GPPlugin):
             base_model = default_ver.get('baseModel', 'Unknown')
             target_path = self.resolve_target_folder(base_model)
 
-        info_html = f"""<style>.civit-details-box {{background-color: #1f2937; color: #ffffff !important; padding: 20px; border-radius: 12px; border: 1px solid #374151; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;}}.civit-details-box h1 {{ color: #ffffff !important; margin-top: 0; line-height: 1.2; font-size: 1.8em; }}.civit-details-box p, .civit-details-box li, .civit-details-box span, .civit-details-box div {{ color: #e5e7eb !important; line-height: 1.6;}}.civit-details-box a {{ color: #60a5fa !important; text-decoration: underline; }}.civit-details-box strong, .civit-details-box b {{ color: #ffffff !important; font-weight: 700; }}.civit-badge-prop {{background-color: #374151 !important;color: #ffffff !important;padding: 6px 10px;border-radius: 6px;display: inline-block;font-size: 0.9em;margin-right: 8px;margin-bottom: 8px;border: 1px solid #4b5563;}}</style><div class="civit-details-box"><h1>{name}</h1><div style="margin-bottom: 20px;"><span class="civit-badge-prop">🛠 <b>{creator}</b></span><span class="civit-badge-prop">📦 <b>{full_data.get('type')}</b></span><span class="civit-badge-prop">🧩 <b>{default_ver.get('baseModel', 'Unknown')}</b></span><span class="civit-badge-prop">🏷 {tags}</span></div><hr style="border-top: 1px solid #4a4d55; margin-bottom: 20px;"><div>{desc}</div></div>"""
+        is_paid, paid_tip = self.paid_info(full_data)
+        paid_badge = (f"<span title='{html_lib.escape(paid_tip, quote=True)}' style='display:inline-block; background:#f59f00; "
+                      f"color:#111 !important; font-size:0.6em; font-weight:800; padding:4px 9px; border-radius:6px; "
+                      f"margin-right:10px; vertical-align:middle; cursor:help;'>$ Paid</span>") if is_paid else ""
+        info_html = f"""<style>.civit-details-box {{background-color: #1f2937; color: #ffffff !important; padding: 20px; border-radius: 12px; border: 1px solid #374151; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;}}.civit-details-box h1 {{ color: #ffffff !important; margin-top: 0; line-height: 1.2; font-size: 1.8em; }}.civit-details-box p, .civit-details-box li, .civit-details-box span, .civit-details-box div {{ color: #e5e7eb !important; line-height: 1.6;}}.civit-details-box a {{ color: #60a5fa !important; text-decoration: underline; }}.civit-details-box strong, .civit-details-box b {{ color: #ffffff !important; font-weight: 700; }}.civit-details-box a.civit-title-link, .civit-details-box a.civit-plain-link {{ color: #ffffff !important; text-decoration: none; }}.civit-details-box a.civit-title-link:hover, .civit-details-box a.civit-plain-link:hover {{ color: #60a5fa !important; text-decoration: underline; }}.civit-badge-prop {{background-color: #374151 !important;color: #ffffff !important;padding: 6px 10px;border-radius: 6px;display: inline-block;font-size: 0.9em;margin-right: 8px;margin-bottom: 8px;border: 1px solid #4b5563;}}</style><div class="civit-details-box"><h1>{paid_badge}{name_link}</h1><div style="margin-bottom: 20px;"><span class="civit-badge-prop">🛠 <b>{creator_html}</b></span><span class="civit-badge-prop">📦 <b>{full_data.get('type')}</b></span><span class="civit-badge-prop">🧩 <b>{default_ver.get('baseModel', 'Unknown')}</b></span><span class="civit-badge-prop">🏷 {tags}</span></div><hr style="border-top: 1px solid #4a4d55; margin-bottom: 20px;"><div>{desc}</div></div>"""
         
         ver_choices = [(f"{v['name']} ({v.get('baseModel','?')})", v['id']) for v in versions]
         first_ver = ver_choices[0][1] if ver_choices else None
@@ -1093,7 +1184,14 @@ class LoraManagerPlugin(WAN2GPPlugin):
             label = f"{f.get('type','Model')} | {f['name']} | {round(f.get('sizeKB',0)/1024, 2)} MB"
             file_opts.append((label, f['downloadUrl']))
 
-        media_html = "<div style='display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:15px;'>"
+        model_site = self.civitai_site(self.is_nsfw_model(model_data))
+        model_page = f"{model_site}/models/{model_data.get('id')}" if model_data.get('id') else model_site
+        link_style = ("position:absolute; top:8px; right:8px; z-index:3; background:rgba(17,24,39,0.85); color:#fff !important; "
+                      "padding:4px 8px; border-radius:6px; font-size:12px; font-weight:600; text-decoration:none; "
+                      "border:1px solid #4b5563; font-family:-apple-system, 'Segoe UI', Roboto, sans-serif;")
+        media_html = ("<div style='color:#9ca3af; font-size:0.9em; margin:4px 0 10px;'>"
+                      "Click <b>View on CivitAI ↗</b> on a sample to see its generation settings, prompt and comments.</div>"
+                      "<div style='display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:15px;'>")
         for img in version.get('images', []):
             url = img.get('url')
             if not url: continue
@@ -1101,11 +1199,19 @@ class LoraManagerPlugin(WAN2GPPlugin):
             src = self.construct_media_url(url, 450, is_vid) if url and "http" not in url else url
             cell_style = "width:100%; aspect-ratio:2/3; background:#000; border-radius:8px; overflow:hidden; border:1px solid #333; position:relative;"
             media_style = "width:100%; height:100%; object-fit:contain; display:block;"
+            image_id = self.civitai_image_id(img)
+            # Sample's own page (settings/comments); if its ID is unknown, fall back to the model page.
+            if image_id:
+                sample_url, sample_tip = f"{self.civitai_site(self.is_nsfw_image(img))}/images/{image_id}", "Open this sample on CivitAI (settings, prompt, comments)"
+            else:
+                sample_url, sample_tip = model_page, "Sample page unavailable - open the model page on CivitAI"
+            link_html = (f"<a href='{sample_url}' target='_blank' rel='noopener noreferrer' "
+                         f"style=\"{link_style}\" title='{sample_tip}'>View on CivitAI ↗</a>")
             if is_vid:
                 poster = self.construct_media_url(url, 450, False) if url and "http" not in url else ""
-                media_html += f"<div style='{cell_style}'><video src='{src}' poster='{poster}' loop muted playsinline controls onmouseover=\"this.play()\" onmouseout=\"this.pause()\" style='{media_style}'></video></div>"
+                media_html += f"<div style='{cell_style}'>{link_html}<video src='{src}' poster='{poster}' loop muted playsinline controls onmouseover=\"this.play()\" onmouseout=\"this.pause()\" style='{media_style}'></video></div>"
             else:
-                media_html += f"<div style='{cell_style}'><img src='{src}' loading='lazy' style='{media_style}'></div>"
+                media_html += f"<div style='{cell_style}'>{link_html}<img src='{src}' loading='lazy' style='{media_style}'></div>"
         media_html += "</div>"
         
         return gr.update(choices=file_opts, value=file_opts[0][1] if file_opts else None), media_html, new_target_folder
@@ -1281,18 +1387,6 @@ class LoraManagerPlugin(WAN2GPPlugin):
             return gr.update(value=True), category_update, lora_list_update
         return gr.update(value=True), gr.update(), gr.update()
 
-    def resolve_path(self, item_name):
-        is_recursive = os.path.sep in item_name or "/" in item_name
-        if is_recursive: return os.path.join(self.lora_root, item_name)
-        for root, _, files in os.walk(self.lora_root):
-            if item_name in files: return os.path.join(root, item_name)
-        return item_name
-
-    def save_lset_prompt(self, full_path, prompt):
-        if not full_path or not os.path.exists(full_path): return
-        self.write_lset(full_path, prompt)
-        gr.Info("Saved to .lset file!")
-
     def discover_lora_root(self, state):
         try: 
             d = self.get_lora_dir(self.get_state_model_type(state))
@@ -1321,53 +1415,263 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 dmap[f] = f"{f} ({mstr})"
         return dmap
 
-    def update_action_options(self, selected_items):
-        if not selected_items:
-            return gr.update(choices=[], value=[], visible=False), gr.update(choices=[], value=[], visible=False), gr.update(visible=False)
-        
-        all_prompts = []
-        all_loras = set()
-        
-        for lora in selected_items:
-            all_loras.add(os.path.basename(lora))
+    # ---------- LoRA Manager: single-LoRA details & apply to generator ----------
 
-            full_path = self.resolve_path(lora)
-            data = self.read_lset_data(full_path)
+    @staticmethod
+    def html_to_text(html_text):
+        """CivitAI descriptions are HTML; turn them into readable plain text for the description box."""
+        if not html_text: return ""
+        t = re.sub(r"(?is)<(script|style).*?</\1>", "", str(html_text))
+        t = re.sub(r"(?i)<br\s*/?>", "\n", t)
+        t = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|blockquote)>", "\n", t)
+        t = re.sub(r"(?i)<li[^>]*>", "• ", t)
+        t = html_lib.unescape(re.sub(r"<[^>]+>", "", t))
+        t = re.sub(r"[ \t]+\n", "\n", t)
+        return re.sub(r"\n{3,}", "\n\n", t).strip()
 
-            p = data.get("prompt", "")
-            if p:
-                if isinstance(p, list): all_prompts.extend([x.strip() for x in p if x.strip()])
-                elif isinstance(p, str) and p.strip(): all_prompts.append(p.strip())
+    def read_lora_metadata(self, full_path):
+        json_path = self.get_civitai_json_path(full_path)
+        if os.path.exists(json_path):
+            try:
+                with open(json_path, 'r', encoding='utf-8') as f: return json.load(f)
+            except Exception: pass
+        return None
 
-            deps = data.get("loras", [])
-            for d in deps:
-                all_loras.add(os.path.basename(d))
-        
-        unique_prompts = sorted(list(set(all_prompts)))
-        unique_loras = sorted(list(all_loras))
-        
-        return (
-            gr.update(choices=unique_prompts, value=unique_prompts, visible=True), 
-            gr.update(choices=unique_loras, value=unique_loras, visible=True),
-            gr.update(visible=True)
-        )
+    def lora_title(self, full_path, meta=None):
+        meta = meta if meta is not None else self.read_lora_metadata(full_path)
+        name = ((meta or {}).get('model') or {}).get('name')
+        return name or os.path.splitext(os.path.basename(full_path))[0]
 
-    def finalize_injection(self, selected_prompts, selected_loras, prompt_mode, lora_mode, current_prompt, current_loras):
-        p_text = ", ".join(selected_prompts) if selected_prompts else ""
-        new_prompt = p_text if prompt_mode == "Overwrite Current Prompts" else (f"{current_prompt}\n{p_text}" if current_prompt and p_text else (current_prompt or p_text))
+    def ensure_model_details(self, full_path, meta, key=""):
+        """The by-hash metadata has no model description; fetch it once from /models/<id> and cache it in the JSON."""
+        model = meta.setdefault('model', {})
+        if 'description' in model or not meta.get('modelId'): return meta
+        try:
+            r = requests.get(f"{REST_URL}/{meta['modelId']}", headers=self.get_headers(key), timeout=20)
+            if r.status_code == 200:
+                d = r.json()
+                model.update({'description': d.get('description') or "", 'nsfw': d.get('nsfw'),
+                              'nsfwLevel': d.get('nsfwLevel'), 'tags': d.get('tags') or [],
+                              'name': model.get('name') or d.get('name'), 'type': model.get('type') or d.get('type')})
+                with open(self.get_civitai_json_path(full_path), 'w', encoding='utf-8') as f: json.dump(meta, f, indent=4)
+        except Exception as e:
+            print(f"[LoRA Manager] Could not fetch model description: {e}")
+        return meta
 
-        final_loras = [] if lora_mode == "Overwrite Current Loras" else (current_loras or []).copy()
-        
-        if selected_loras:
-            for l in selected_loras:
-                if l not in final_loras:
-                    final_loras.append(l)
-            
-        gr.Info(f"Injected {len(selected_loras) if selected_loras else 0} LoRAs and {len(selected_prompts) if selected_prompts else 0} prompts")
-        # WanGP v20+ provides goto_media_tab; older versions had goto_video_tab.
-        goto = getattr(self, "goto_media_tab", None) or getattr(self, "goto_video_tab", None)
-        return new_prompt, final_loras, (goto(None) if goto else gr.update())
+    def _details_result(self, rel, full_path, meta, status=""):
+        model = (meta or {}).get('model') or {}
+        title = self.lora_title(full_path, meta)
+        model_id = (meta or {}).get('modelId')
+        default_triggers = ", ".join(w.strip() for w in ((meta or {}).get('trainedWords') or []) if w and w.strip())
+        lset = self.read_lset_data(full_path)
+        saved = lset.get("prompt")
+        saved = ", ".join(saved) if isinstance(saved, list) else (saved or "")
+        triggers = saved if saved.strip() else default_triggers
+        mult = str(lset.get("loras_mult") or "1.0").strip() or "1.0"
 
+        if meta:
+            nsfw = self.is_nsfw_model({'nsfw': model.get('nsfw'), 'nsfwLevel': model.get('nsfwLevel'), 'tags': model.get('tags')})
+            url = f"{self.civitai_site(nsfw)}/models/{model_id}" if model_id else ""
+            if meta.get('id') and url: url += f"?modelVersionId={meta['id']}"
+            title_html = html_lib.escape(title)
+            if url:
+                title_html = (f"<a href='{url}' target='_blank' rel='noopener noreferrer' title='Open on CivitAI' "
+                              f"style='color:inherit; text-decoration:none;'>{title_html} <span style='font-size:0.6em;'>↗</span></a>")
+            sub = " · ".join(html_lib.escape(str(x)) for x in [meta.get('name') and f"Version: {meta.get('name')}",
+                                                                meta.get('baseModel') and f"Base: {meta.get('baseModel')}"] if x)
+            desc = self.html_to_text(model.get('description')) or self.html_to_text(meta.get('description')) or "No description on CivitAI."
+        else:
+            title_html, sub = html_lib.escape(title), ""
+            desc = "No CivitAI info for this file yet. Click “Fetch / Update CivitAI Info” to look it up by its hash."
+        header = (f"<div style='margin-bottom:4px'><h2 style='margin:0 0 4px; line-height:1.25'>{title_html}</h2>"
+                  f"<div style='opacity:0.75; font-size:0.9em'>{sub + ' · ' if sub else ''}File: {html_lib.escape(rel)}</div></div>")
+        return [rel, gr.update(visible=False), gr.update(visible=True), header, desc, triggers, default_triggers, mult,
+                model_id, gr.update(interactive=bool(model_id)), status]
+
+    def show_lora_details(self, state, rel, auto_fetch, key):
+        rel = (rel or "").strip()
+        if not rel:
+            return ["", gr.update(visible=True), gr.update(visible=False)] + [gr.update()] * 8
+        self.lora_root = self.discover_lora_root(state)
+        full_path = os.path.join(self.lora_root, rel)
+        meta = self.read_lora_metadata(full_path)
+        status = ""
+        if meta is None and auto_fetch:
+            ok, msg = self._fetch_and_process_single_lora(full_path)
+            meta = self.read_lora_metadata(full_path)
+            status = "" if ok else f"⚠️ CivitAI lookup failed: {msg}"
+        if meta: meta = self.ensure_model_details(full_path, meta, key)
+        return self._details_result(rel, full_path, meta, status)
+
+    def refetch_lora_details(self, state, rel, key):
+        if not rel: return ["", gr.update(), gr.update()] + [gr.update()] * 8
+        self.lora_root = self.discover_lora_root(state)
+        full_path = os.path.join(self.lora_root, rel)
+        ok, msg = self._fetch_and_process_single_lora(full_path)
+        meta = self.read_lora_metadata(full_path)
+        if meta:
+            meta.get('model', {}).pop('description', None)   # force a fresh description
+            meta = self.ensure_model_details(full_path, meta, key)
+        return self._details_result(rel, full_path, meta, "✅ CivitAI info updated." if ok else f"⚠️ CivitAI lookup failed: {msg}")
+
+    def save_lora_triggers(self, state, rel, triggers):
+        if not rel: return
+        full_path = os.path.join(self.discover_lora_root(state), rel)
+        if os.path.exists(full_path): self.write_lset(full_path, (triggers or "").strip())
+
+    @staticmethod
+    def append_triggers_to_prompt(prompt, triggers):
+        """Add trigger words to the end of every prompt line (WanGP treats each line as its own prompt),
+        skipping '#' comment lines and lines that already contain them."""
+        triggers = (triggers or "").strip().strip(",").strip()
+        if not triggers: return prompt or ""
+        if not (prompt or "").strip(): return triggers
+        out = []
+        for line in prompt.split("\n"):
+            body = line.rstrip()
+            if body.strip() and not body.lstrip().startswith("#") and triggers.lower() not in body.lower():
+                body = f"{body.rstrip(',').rstrip()}, {triggers}"
+            out.append(body)
+        return "\n".join(out)
+
+    @staticmethod
+    def remove_triggers_from_prompt(prompt, triggers):
+        """Undo append_triggers_to_prompt for one set of trigger words (used when a LoRA is re-applied)."""
+        triggers = (triggers or "").strip().strip(",").strip()
+        if not triggers or not prompt: return prompt or ""
+        pattern = re.compile(r"(?:,\s*)?" + re.escape(triggers) + r"(?=\s*(?:,|$))", re.IGNORECASE)
+        out = []
+        for line in prompt.split("\n"):
+            if line.strip() and not line.lstrip().startswith("#"):
+                line = pattern.sub("", line)
+                line = re.sub(r"^\s*,\s*", "", line)            # trigger words were the whole line
+                line = re.sub(r",\s*,", ",", line).rstrip()
+            out.append(line)
+        return "\n".join(out)
+
+    def sync_from_generator(self, notify, state, applied, prompt, loras, *rest):
+        """Read the LoRAs and multipliers currently set in the generator and show them in the list.
+        LoRAs not applied from this tab (or whose trigger words are no longer in the prompt) show '-'."""
+        mults = rest[0] if self.loras_multipliers is not None and rest else ""
+        loras = list(loras or [])
+        kept = {}
+        for value, rec in (applied or {}).items():
+            if value not in loras: continue                      # removed in the generator: forget it
+            trig = (rec or {}).get("triggers") or ""
+            if trig and trig.lower() not in (prompt or "").lower(): trig = ""
+            kept[value] = dict(rec, triggers=trig)
+        n = len(loras)
+        if notify: gr.Info(f"Synced {n} LoRA{'s' if n != 1 else ''} from the generator.")
+        return kept, self.render_applied_list(state, loras, mults, kept)
+
+    def render_applied_list(self, state, loras, mults, applied):
+        """Simple reference list of the LoRAs currently in the generator (as of the last apply)."""
+        loras = list(loras or [])
+        if not loras:
+            return "<div style='opacity:0.7'>No LoRAs in the generator yet. Select one in the library and apply it.</div>"
+        try: model_dir = self.get_lora_dir(self.get_state_model_type(state))
+        except Exception: model_dir = None
+        custom = bool(mults) and ("|" in mults or "#" in mults)
+        tokens = [] if custom else (mults or "").split()
+        rows = ""
+        for i, value in enumerate(loras):
+            rec = (applied or {}).get(value) or {}
+            title = rec.get("title")
+            if not title and model_dir:
+                title = self.lora_title(os.path.join(model_dir, value))
+            mult = "see generator" if custom else (tokens[i] if i < len(tokens) else "1")
+            trig = rec.get("triggers") or "—"
+            rows += (f"<tr style='border-top:1px solid rgba(128,128,128,0.25)'><td style='opacity:0.6; padding:4px 6px'>{i + 1}</td>"
+                     f"<td style='padding:4px 6px'><b>{html_lib.escape(title or value)}</b>"
+                     f"<div style='opacity:0.6; font-size:0.85em'>{html_lib.escape(value)}</div></td>"
+                     f"<td style='padding:4px 6px'>{html_lib.escape(mult)}</td><td style='padding:4px 6px'>{html_lib.escape(trig)}</td></tr>")
+        return ("<table style='width:100%; border-collapse:collapse; font-size:0.92em'>"
+                "<thead><tr style='text-align:left; opacity:0.75'><th style='padding:4px 6px'>#</th><th style='padding:4px 6px'>LoRA</th>"
+                "<th style='padding:4px 6px'>Multiplier</th><th style='padding:4px 6px'>Trigger words added</th></tr></thead><tbody>"
+                + rows + "</tbody></table>")
+
+    def apply_lora_to_generator(self, switch_tab, state, rel, use_triggers, triggers, use_mult, mult, applied,
+                                prompt, loras, *rest):
+        """Add the selected LoRA to the generator, or update it in place if it is already there.
+        Outputs: prompt, loras, [multipliers], main_tabs, status, applied-record, applied-list."""
+        has_mult_box = self.loras_multipliers is not None
+        mults = rest[0] if has_mult_box and rest else None
+        applied = dict(applied or {})
+        n_head = 3 if has_mult_box else 2
+        def fail(msg):
+            gr.Warning(msg)
+            return [gr.update()] * (n_head + 1) + [f"⚠️ {msg}", gr.update(), gr.update()]
+
+        if not rel: return fail("Select a LoRA in the library first.")
+        full_path = os.path.join(self.discover_lora_root(state), rel)
+        try:
+            model_lora_dir = os.path.abspath(self.get_lora_dir(self.get_state_model_type(state)))
+            lora_value = os.path.relpath(os.path.abspath(full_path), model_lora_dir)
+        except Exception:
+            lora_value = ".."
+        if lora_value.startswith(".."):
+            folder = os.path.basename(os.path.dirname(os.path.abspath(full_path)))
+            return fail(f"This LoRA is in the '{folder}' folder, which the model selected in the generator doesn't use. "
+                        f"Switch the generator to a matching model first.")
+        lora_value = lora_value.replace("\\", "/")
+
+        mult = (mult or "").strip() or "1.0"
+        if use_mult and not re.fullmatch(r"[0-9.;,\-]+", mult):
+            return fail(f"LoRA multiplier '{mult}' isn't valid. Use a number like 0.8, or WanGP's 0.8;0.5 phase format.")
+
+        loras = list(loras or [])
+        updating = lora_value in loras
+        if updating:
+            idx = loras.index(lora_value)
+        else:
+            loras.append(lora_value); idx = len(loras) - 1
+
+        notes = []
+        new_mults = mults
+        mult_applied = False
+        if has_mult_box and use_mult:
+            text = mults or ""
+            if "|" in text or any(l.lstrip().startswith("#") for l in text.splitlines()):
+                notes.append("multiplier not set (your multipliers use '|' or comments - please edit them by hand)")
+            else:
+                tokens = text.split()
+                tokens += ["1"] * (len(loras) - len(tokens))
+                tokens[idx] = mult
+                new_mults = " ".join(tokens)
+                mult_applied = True
+
+        # Re-applying replaces this LoRA's earlier trigger words instead of adding a second copy.
+        triggers = (triggers or "").strip()
+        new_prompt = prompt or ""
+        previous = (applied.get(lora_value) or {}).get("triggers") or ""
+        if updating and previous and previous != (triggers if use_triggers else ""):
+            new_prompt = self.remove_triggers_from_prompt(new_prompt, previous)
+        if use_triggers and triggers:
+            new_prompt = self.append_triggers_to_prompt(new_prompt, triggers)
+        elif use_triggers:
+            notes.append("no trigger words to add")
+
+        # Remember this LoRA's trigger words and multiplier (WanGP .lset preset format).
+        self.write_lset(full_path, triggers, loras_mult=mult if use_mult else None)
+
+        title = self.lora_title(full_path)
+        applied[lora_value] = {"title": title, "triggers": triggers if use_triggers else ""}
+        verb = "Updated" if updating else "Added"
+        done = f"{verb} '{title}'" + (f" (x{mult})" if mult_applied else "") + \
+               (" with its trigger words" if use_triggers and triggers else "") + \
+               (" in the generator." if updating else " to the generator.")
+        if notes: done += " Note: " + "; ".join(notes) + "."
+        gr.Info(done)
+
+        tab_update = gr.update()
+        if switch_tab:
+            goto = getattr(self, "goto_media_tab", None) or getattr(self, "goto_video_tab", None)
+            try: tab_update = goto(state) if goto else gr.update()
+            except Exception as e:
+                print(f"[LoRA Manager] Could not switch to the generator tab: {e}")
+        outs = [new_prompt, loras] + ([new_mults] if has_mult_box else [])
+        applied_html = self.render_applied_list(state, loras, new_mults, applied)
+        return outs + [tab_update, f"✅ {done}", applied, applied_html]
 
 # Wrap UI builders and event handlers so every call, its duration and any traceback is logged.
 for _name in [
@@ -1375,7 +1679,8 @@ for _name in [
     "force_refresh", "render_lora_grid", "batch_update_metadata",
     "run_search", "next_page", "prev_page", "fetch_page",
     "on_select_model", "update_version_files", "download_model", "create_finetune_definition",
-    "bridge_manager_to_browser", "update_action_options", "finalize_injection",
+    "bridge_manager_to_browser", "show_lora_details", "refetch_lora_details", "save_lora_triggers",
+    "apply_lora_to_generator", "sync_from_generator",
     "filter_base_choices", "select_base_matches",
 ]:
     setattr(LoraManagerPlugin, _name, _logged(getattr(LoraManagerPlugin, _name)))
