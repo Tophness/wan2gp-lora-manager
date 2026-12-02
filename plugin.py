@@ -171,7 +171,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
 
         self.on_tab_outputs = []
 
+        # WanGP joins every plugin's JS with plain newlines, so this snippet starts with ';' and is
+        # wrapped in its own function: neighbouring plugins' code can't run into it, or it into them.
         self.add_custom_js("""
+          ;(function () {
             window.civitSelectCard = function(id) {
                 const container = document.getElementById('civit_bridge_input');
                 if (!container) return;
@@ -179,12 +182,12 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 if (!textarea) return;
                 textarea.value = id;
                 textarea.dispatchEvent(new Event('input', { bubbles: true }));
-            }
+            };
 
             window.triggerManagerToBrowser = function() {
                 const btn = document.getElementById('manager_to_browser_btn');
                 if (btn) btn.click();
-            }
+            };
 
             // Library grid: single selection. Sends the LoRA's path (relative to the loras root) to Python.
             window.selectLoraCard = function(el, relpath) {
@@ -197,7 +200,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 if (!textarea || textarea.value === relpath) return;
                 textarea.value = relpath;
                 textarea.dispatchEvent(new Event('input', { bubbles: true }));
-            }
+            };
 
             // Clipboard copy with a fallback for plain-http pages (e.g. remote IP), where navigator.clipboard is unavailable.
             window.loraManagerCopy = function(text) {
@@ -211,7 +214,8 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 };
                 if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).catch(fallback);
                 else fallback();
-            }
+            };
+          })();
         """)
         log("custom JS registered")
 
