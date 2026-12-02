@@ -39,6 +39,7 @@
 
 ### Fixes
 
+- The plugin's JavaScript can no longer break other plugins. WanGP joins all plugin scripts with plain line breaks, and a missing semicolon at the end of this plugin's script made the next one fail when it began with `(`. That stopped the top bar and other plugins from loading on some installs.
 - "Send to generator" works on WanGP v20 (`goto_media_tab` replaces the removed `goto_video_tab`).
 - After a page refresh, the API key and other Settings fields show the saved values, instead of the values from when WanGP started.
 - Fixed a crash in "Update Metadata" for a single category (`files_to_process` was undefined), and a missing `traceback` import.
