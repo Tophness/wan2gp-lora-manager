@@ -1,8 +1,8 @@
 {
   "name": "LoRA Manager",
   "author": "Tophness",
-  "version": "2.5.5",
-  "description": "Manage local LoRAs with lset support and granular prompt/file injection.",
+  "version": "2.6.0",
+  "description": "Manage local LoRAs with lset support: review trigger words and multipliers, then apply them to the generator. Browse CivitAI with live base model filters, keyword/@user/model ID search, paginated results, Hide Paid and links to CivitAI.",
   "date": "",
   "wan2gp_version": ""
 }
